@@ -4,6 +4,8 @@
 
 This is a real-time drowsiness detection application built with Streamlit that monitors a user's eyes using computer vision to detect signs of drowsiness. The system uses MediaPipe's Face Mesh to track facial landmarks and calculates the Eye Aspect Ratio (EAR) to determine if eyes are closed for extended periods. When drowsiness is detected (eyes closed for 10+ seconds), the system triggers an alert with audio notifications.
 
+The application uses WebRTC technology via streamlit-webrtc to access the user's browser camera, making it fully functional in cloud environments like Replit without requiring local camera hardware on the server.
+
 The primary use case is driver safety monitoring, helping prevent accidents caused by drowsy driving.
 
 ## User Preferences
@@ -41,8 +43,16 @@ Preferred communication style: Simple, everyday language.
 
 **Rationale**: Generating alerts programmatically eliminates external audio file dependencies and ensures consistent alert sounds across deployments. The three-beep pattern is attention-grabbing without being overly jarring.
 
+### Video Streaming Architecture
+- **WebRTC Integration**: streamlit-webrtc for browser-to-server real-time video streaming
+- **VideoTransformer Pattern**: Custom DrowsinessDetector class inheriting from VideoTransformerBase
+- **Threading Model**: Async processing with state exposed via transformer attributes
+- **Client-Side Camera Access**: WebRTC accesses the user's browser camera, eliminating need for server-side hardware
+
+**Rationale**: WebRTC enables the application to run in cloud environments (like Replit) by accessing the user's local camera through their browser. The VideoTransformer pattern provides a clean abstraction for frame-by-frame processing while respecting Streamlit's threading constraints.
+
 ### Data Processing
-- **Image Processing**: OpenCV (cv2) for camera input and frame manipulation
+- **Image Processing**: OpenCV (cv2) for frame manipulation and annotation
 - **Numerical Computations**: NumPy for array operations and audio synthesis
 - **Spatial Calculations**: SciPy's distance module for Euclidean distance calculations in EAR formula
 
@@ -67,17 +77,20 @@ Preferred communication style: Simple, everyday language.
 
 ### Core Libraries
 - **Streamlit**: Web application framework for UI and deployment
-- **OpenCV (cv2)**: Camera access and image processing operations
+- **streamlit-webrtc**: WebRTC integration for browser camera access
+- **OpenCV (cv2)**: Image processing operations and frame annotation
 - **MediaPipe**: Google's ML solution for face mesh detection and landmark tracking
 - **NumPy**: Numerical computations, array operations, and audio wave generation
 - **SciPy**: Spatial distance calculations for EAR metric
+- **av (PyAV)**: Video frame encoding/decoding for WebRTC pipeline
 
 ### Hardware Requirements
-- Webcam or camera device for video input
+- Browser with webcam access (Chrome, Firefox, Edge recommended)
 - Audio output capability for alert playback
+- Stable internet connection for WebRTC communication
 
 ### No External Services
-This application runs entirely locally with no external API calls, databases, or cloud services. All processing happens on the client machine, ensuring privacy and reducing latency.
+This application runs without external API calls, databases, or cloud services. Video processing happens in real-time between the browser and server, ensuring privacy. The WebRTC connection is peer-to-peer style with STUN servers for NAT traversal only.
 
 ### Future Integration Considerations
 - Could integrate with cloud storage for logging drowsiness events
