@@ -4,8 +4,7 @@ import mediapipe as mp
 import numpy as np
 from scipy.spatial import distance
 import time
-import tempfile
-import os
+import base64
 
 # Configuration de la page
 st.set_page_config(
@@ -51,20 +50,50 @@ def get_eye_points(landmarks, eye_indices, frame_width, frame_height):
     return np.array(points)
 
 
-def play_alert_sound():
-    """Joue un son d'alerte"""
-    # Création d'un fichier audio temporaire avec des bips
-    try:
-        # Utilisation de la commande système pour jouer un bip
-        # Cela fonctionne sur Linux
-        os.system('printf "\\a"')
-    except:
-        pass
+def autoplay_audio(file_path):
+    """Joue automatiquement un fichier audio côté client"""
+    with open(file_path, "rb") as f:
+        data = f.read()
+        b64 = base64.b64encode(data).decode()
+        md = f"""
+            <audio autoplay loop>
+            <source src="data:audio/wav;base64,{b64}" type="audio/wav">
+            </audio>
+            """
+        st.markdown(md, unsafe_allow_html=True)
+
+
+def cleanup_resources():
+    """Nettoie les ressources (caméra et face_mesh)"""
+    if st.session_state.cap is not None:
+        st.session_state.cap.release()
+        st.session_state.cap = None
+    if st.session_state.face_mesh is not None:
+        st.session_state.face_mesh.close()
+        st.session_state.face_mesh = None
+
+
+def initialize_session_state():
+    """Initialise les variables de session state"""
+    if 'running' not in st.session_state:
+        st.session_state.running = False
+    if 'cap' not in st.session_state:
+        st.session_state.cap = None
+    if 'face_mesh' not in st.session_state:
+        st.session_state.face_mesh = None
+    if 'eyes_closed_start' not in st.session_state:
+        st.session_state.eyes_closed_start = None
+    if 'alert_active' not in st.session_state:
+        st.session_state.alert_active = False
+    if 'audio_played' not in st.session_state:
+        st.session_state.audio_played = False
 
 
 def main():
     st.title("🚗 Système de Détection de Somnolence")
     st.markdown("### Surveillance de l'état du conducteur")
+    
+    initialize_session_state()
     
     # Colonnes pour l'interface
     col1, col2 = st.columns([2, 1])
@@ -84,51 +113,52 @@ def main():
     start_button = st.button("▶️ Démarrer la surveillance", type="primary")
     stop_button = st.button("⏹️ Arrêter")
     
-    if 'running' not in st.session_state:
-        st.session_state.running = False
-    
     if start_button:
         st.session_state.running = True
+        st.session_state.eyes_closed_start = None
+        st.session_state.alert_active = False
+        st.session_state.audio_played = False
+        
+        if st.session_state.cap is None:
+            st.session_state.cap = cv2.VideoCapture(0)
+        
+        if st.session_state.face_mesh is None:
+            st.session_state.face_mesh = mp_face_mesh.FaceMesh(
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5
+            )
     
     if stop_button:
         st.session_state.running = False
+        cleanup_resources()
+        st.session_state.eyes_closed_start = None
+        st.session_state.alert_active = False
+        st.session_state.audio_played = False
     
-    if st.session_state.running:
-        # Ouverture de la caméra
-        cap = cv2.VideoCapture(0)
-        
-        if not cap.isOpened():
+    if st.session_state.running and st.session_state.cap is not None:
+        if not st.session_state.cap.isOpened():
             st.error("❌ Impossible d'accéder à la caméra. Vérifiez que votre caméra est connectée.")
-            return
-        
-        # Variables de tracking
-        eyes_closed_start = None
-        alert_active = False
-        
-        with mp_face_mesh.FaceMesh(
-            max_num_faces=1,
-            refine_landmarks=True,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5
-        ) as face_mesh:
+            st.warning("ℹ️ Cliquez sur 'Démarrer la surveillance' pour réessayer.")
+            st.session_state.running = False
+            cleanup_resources()
+        else:
+            ret, frame = st.session_state.cap.read()
             
-            while st.session_state.running:
-                ret, frame = cap.read()
-                
-                if not ret:
-                    st.error("❌ Erreur lors de la lecture de la caméra")
-                    break
-                
-                # Convertir BGR en RGB
+            if not ret:
+                st.error("❌ Erreur lors de la lecture de la caméra")
+                st.warning("ℹ️ Cliquez sur 'Démarrer la surveillance' pour réessayer.")
+                st.session_state.running = False
+                cleanup_resources()
+            else:
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 frame_height, frame_width = frame.shape[:2]
                 
-                # Détection du visage
-                results = face_mesh.process(frame_rgb)
+                results = st.session_state.face_mesh.process(frame_rgb)
                 
                 if results.multi_face_landmarks:
                     for face_landmarks in results.multi_face_landmarks:
-                        # Dessiner le maillage du visage
                         mp_drawing.draw_landmarks(
                             image=frame_rgb,
                             landmark_list=face_landmarks,
@@ -139,7 +169,6 @@ def main():
                             )
                         )
                         
-                        # Extraire les points des yeux
                         left_eye_points = get_eye_points(
                             face_landmarks.landmark, LEFT_EYE, frame_width, frame_height
                         )
@@ -147,39 +176,33 @@ def main():
                             face_landmarks.landmark, RIGHT_EYE, frame_width, frame_height
                         )
                         
-                        # Calculer l'EAR pour chaque œil
                         left_ear = calculate_ear(left_eye_points)
                         right_ear = calculate_ear(right_eye_points)
                         avg_ear = (left_ear + right_ear) / 2.0
                         
-                        # Dessiner les contours des yeux
                         cv2.polylines(frame_rgb, [left_eye_points], True, (255, 0, 0), 2)
                         cv2.polylines(frame_rgb, [right_eye_points], True, (255, 0, 0), 2)
                         
-                        # Déterminer si les yeux sont fermés
                         if avg_ear < EAR_THRESHOLD:
-                            # Yeux fermés
-                            if eyes_closed_start is None:
-                                eyes_closed_start = time.time()
+                            if st.session_state.eyes_closed_start is None:
+                                st.session_state.eyes_closed_start = time.time()
                             
-                            elapsed_time = time.time() - eyes_closed_start
+                            elapsed_time = time.time() - st.session_state.eyes_closed_start
                             
-                            # Afficher l'état
                             status_placeholder.error("👁️ YEUX FERMÉS")
                             ear_placeholder.metric("EAR (Eye Aspect Ratio)", f"{avg_ear:.3f}")
                             timer_placeholder.warning(f"⏱️ Durée: {elapsed_time:.1f}s / {CLOSED_EYES_TIME}s")
                             
-                            # Afficher un message sur la vidéo
                             cv2.putText(
                                 frame_rgb, "YEUX FERMES!", 
                                 (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 
                                 1, (255, 0, 0), 2
                             )
                             
-                            # Déclencher l'alerte après 10 secondes
                             if elapsed_time >= CLOSED_EYES_TIME:
-                                if not alert_active:
-                                    alert_active = True
+                                if not st.session_state.alert_active:
+                                    st.session_state.alert_active = True
+                                    st.session_state.audio_played = False
                                 
                                 alert_placeholder.error("🚨 ALERTE! RÉVEILLEZ-VOUS! 🚨")
                                 cv2.putText(
@@ -187,12 +210,14 @@ def main():
                                     (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 
                                     1.5, (0, 0, 255), 3
                                 )
-                                # Jouer le son d'alerte
-                                play_alert_sound()
+                                
+                                if not st.session_state.audio_played:
+                                    autoplay_audio("alert.wav")
+                                    st.session_state.audio_played = True
                         else:
-                            # Yeux ouverts
-                            eyes_closed_start = None
-                            alert_active = False
+                            st.session_state.eyes_closed_start = None
+                            st.session_state.alert_active = False
+                            st.session_state.audio_played = False
                             
                             status_placeholder.success("✅ YEUX OUVERTS")
                             ear_placeholder.metric("EAR (Eye Aspect Ratio)", f"{avg_ear:.3f}")
@@ -205,13 +230,12 @@ def main():
                                 1, (0, 255, 0), 2
                             )
                 else:
-                    # Aucun visage détecté
                     status_placeholder.warning("⚠️ Aucun visage détecté")
                     ear_placeholder.empty()
                     timer_placeholder.empty()
                     alert_placeholder.empty()
-                    eyes_closed_start = None
-                    alert_active = False
+                    st.session_state.eyes_closed_start = None
+                    st.session_state.alert_active = False
                     
                     cv2.putText(
                         frame_rgb, "Aucun visage detecte", 
@@ -219,14 +243,10 @@ def main():
                         1, (255, 255, 0), 2
                     )
                 
-                # Afficher le cadre
                 frame_placeholder.image(frame_rgb, channels="RGB", use_container_width=True)
                 
-                # Petite pause pour éviter de surcharger le système
                 time.sleep(0.03)
-        
-        cap.release()
-        st.session_state.running = False
+                st.rerun()
     else:
         st.info("👆 Cliquez sur 'Démarrer la surveillance' pour commencer la détection")
         st.markdown("""
