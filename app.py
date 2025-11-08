@@ -5,36 +5,34 @@ import numpy as np
 from scipy.spatial import distance
 import time
 import base64
+from streamlit_webrtc import webrtc_streamer, VideoTransformerBase, RTCConfiguration
+import av
 
-# Configuration de la page
 st.set_page_config(
     page_title="Détection de Somnolence",
     page_icon="🚗",
     layout="wide"
 )
 
-# Initialisation de MediaPipe Face Mesh
 mp_face_mesh = mp.solutions.face_mesh
 mp_drawing = mp.solutions.drawing_utils
 
-# Points de repère des yeux dans MediaPipe Face Mesh
 LEFT_EYE = [362, 385, 387, 263, 373, 380]
 RIGHT_EYE = [33, 160, 158, 133, 153, 144]
 
-# Seuil EAR pour détecter les yeux fermés
 EAR_THRESHOLD = 0.25
-CLOSED_EYES_TIME = 10  # 10 secondes
+CLOSED_EYES_TIME = 10
+
+RTC_CONFIGURATION = RTCConfiguration(
+    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+)
 
 
 def calculate_ear(eye_points):
     """Calcule l'Eye Aspect Ratio (EAR) pour détecter les yeux fermés"""
-    # Distances verticales
     A = distance.euclidean(eye_points[1], eye_points[5])
     B = distance.euclidean(eye_points[2], eye_points[4])
-    # Distance horizontale
     C = distance.euclidean(eye_points[0], eye_points[3])
-    
-    # Formule EAR
     ear = (A + B) / (2.0 * C)
     return ear
 
@@ -63,39 +61,111 @@ def autoplay_audio(file_path):
         st.markdown(md, unsafe_allow_html=True)
 
 
-def cleanup_resources():
-    """Nettoie les ressources (caméra et face_mesh)"""
-    if st.session_state.cap is not None:
-        st.session_state.cap.release()
-        st.session_state.cap = None
-    if st.session_state.face_mesh is not None:
-        st.session_state.face_mesh.close()
-        st.session_state.face_mesh = None
-
-
-def initialize_session_state():
-    """Initialise les variables de session state"""
-    if 'running' not in st.session_state:
-        st.session_state.running = False
-    if 'cap' not in st.session_state:
-        st.session_state.cap = None
-    if 'face_mesh' not in st.session_state:
-        st.session_state.face_mesh = None
-    if 'eyes_closed_start' not in st.session_state:
-        st.session_state.eyes_closed_start = None
-    if 'alert_active' not in st.session_state:
-        st.session_state.alert_active = False
-    if 'audio_played' not in st.session_state:
-        st.session_state.audio_played = False
+class DrowsinessDetector(VideoTransformerBase):
+    """Détecteur de somnolence basé sur MediaPipe Face Mesh"""
+    
+    def __init__(self):
+        self.face_mesh = mp_face_mesh.FaceMesh(
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5
+        )
+        self.eyes_closed_start = None
+        self.alert_active = False
+        self.current_ear = 0.0
+        self.elapsed_time = 0.0
+        self.face_detected = False
+    
+    def transform(self, frame):
+        img = frame.to_ndarray(format="bgr24")
+        
+        frame_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        frame_height, frame_width = img.shape[:2]
+        
+        results = self.face_mesh.process(frame_rgb)
+        
+        if results.multi_face_landmarks:
+            self.face_detected = True
+            for face_landmarks in results.multi_face_landmarks:
+                mp_drawing.draw_landmarks(
+                    image=img,
+                    landmark_list=face_landmarks,
+                    connections=mp_face_mesh.FACEMESH_CONTOURS,
+                    landmark_drawing_spec=None,
+                    connection_drawing_spec=mp_drawing.DrawingSpec(
+                        color=(0, 255, 0), thickness=1, circle_radius=1
+                    )
+                )
+                
+                left_eye_points = get_eye_points(
+                    face_landmarks.landmark, LEFT_EYE, frame_width, frame_height
+                )
+                right_eye_points = get_eye_points(
+                    face_landmarks.landmark, RIGHT_EYE, frame_width, frame_height
+                )
+                
+                left_ear = calculate_ear(left_eye_points)
+                right_ear = calculate_ear(right_eye_points)
+                avg_ear = (left_ear + right_ear) / 2.0
+                self.current_ear = avg_ear
+                
+                cv2.polylines(img, [left_eye_points], True, (255, 0, 0), 2)
+                cv2.polylines(img, [right_eye_points], True, (255, 0, 0), 2)
+                
+                if avg_ear < EAR_THRESHOLD:
+                    if self.eyes_closed_start is None:
+                        self.eyes_closed_start = time.time()
+                    
+                    self.elapsed_time = time.time() - self.eyes_closed_start
+                    
+                    cv2.putText(
+                        img, "YEUX FERMES!", 
+                        (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 
+                        1, (0, 0, 255), 2
+                    )
+                    
+                    if self.elapsed_time >= CLOSED_EYES_TIME:
+                        self.alert_active = True
+                        
+                        cv2.putText(
+                            img, "!!! ALERTE !!!", 
+                            (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 
+                            1.5, (0, 0, 255), 3
+                        )
+                else:
+                    self.eyes_closed_start = None
+                    self.alert_active = False
+                    self.elapsed_time = 0.0
+                    
+                    cv2.putText(
+                        img, "YEUX OUVERTS", 
+                        (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 
+                        1, (0, 255, 0), 2
+                    )
+        else:
+            self.face_detected = False
+            self.eyes_closed_start = None
+            self.alert_active = False
+            self.elapsed_time = 0.0
+            self.current_ear = 0.0
+            
+            cv2.putText(
+                img, "Aucun visage detecte", 
+                (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 
+                1, (0, 255, 255), 2
+            )
+        
+        return av.VideoFrame.from_ndarray(img, format="bgr24")
 
 
 def main():
     st.title("🚗 Système de Détection de Somnolence")
     st.markdown("### Surveillance de l'état du conducteur")
     
-    initialize_session_state()
+    if 'last_alert_state' not in st.session_state:
+        st.session_state.last_alert_state = False
     
-    # Colonnes pour l'interface
     col1, col2 = st.columns([2, 1])
     
     with col2:
@@ -104,162 +174,74 @@ def main():
         ear_placeholder = st.empty()
         timer_placeholder = st.empty()
         alert_placeholder = st.empty()
+        audio_placeholder = st.empty()
     
     with col1:
         st.markdown("### 📹 Caméra en temps réel")
-        frame_placeholder = st.empty()
-    
-    # Boutons de contrôle
-    start_button = st.button("▶️ Démarrer la surveillance", type="primary")
-    stop_button = st.button("⏹️ Arrêter")
-    
-    if start_button:
-        st.session_state.running = True
-        st.session_state.eyes_closed_start = None
-        st.session_state.alert_active = False
-        st.session_state.audio_played = False
+        st.info("💡 Autorisez l'accès à votre caméra dans votre navigateur pour commencer la surveillance.")
         
-        if st.session_state.cap is None:
-            st.session_state.cap = cv2.VideoCapture(0)
+        webrtc_ctx = webrtc_streamer(
+            key="drowsiness-detection",
+            video_transformer_factory=DrowsinessDetector,
+            rtc_configuration=RTC_CONFIGURATION,
+            media_stream_constraints={"video": True, "audio": False},
+            async_processing=True,
+        )
+    
+    if webrtc_ctx.video_transformer:
+        detector = webrtc_ctx.video_transformer
         
-        if st.session_state.face_mesh is None:
-            st.session_state.face_mesh = mp_face_mesh.FaceMesh(
-                max_num_faces=1,
-                refine_landmarks=True,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5
-            )
-    
-    if stop_button:
-        st.session_state.running = False
-        cleanup_resources()
-        st.session_state.eyes_closed_start = None
-        st.session_state.alert_active = False
-        st.session_state.audio_played = False
-    
-    if st.session_state.running and st.session_state.cap is not None:
-        if not st.session_state.cap.isOpened():
-            st.error("❌ Impossible d'accéder à la caméra. Vérifiez que votre caméra est connectée.")
-            st.warning("ℹ️ Cliquez sur 'Démarrer la surveillance' pour réessayer.")
-            st.session_state.running = False
-            cleanup_resources()
-        else:
-            ret, frame = st.session_state.cap.read()
-            
-            if not ret:
-                st.error("❌ Erreur lors de la lecture de la caméra")
-                st.warning("ℹ️ Cliquez sur 'Démarrer la surveillance' pour réessayer.")
-                st.session_state.running = False
-                cleanup_resources()
+        if detector.face_detected:
+            if detector.elapsed_time > 0:
+                status_placeholder.error("👁️ YEUX FERMÉS")
+                timer_placeholder.warning(f"⏱️ Durée: {detector.elapsed_time:.1f}s / {CLOSED_EYES_TIME}s")
             else:
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frame_height, frame_width = frame.shape[:2]
-                
-                results = st.session_state.face_mesh.process(frame_rgb)
-                
-                if results.multi_face_landmarks:
-                    for face_landmarks in results.multi_face_landmarks:
-                        mp_drawing.draw_landmarks(
-                            image=frame_rgb,
-                            landmark_list=face_landmarks,
-                            connections=mp_face_mesh.FACEMESH_CONTOURS,
-                            landmark_drawing_spec=None,
-                            connection_drawing_spec=mp_drawing.DrawingSpec(
-                                color=(0, 255, 0), thickness=1, circle_radius=1
-                            )
-                        )
-                        
-                        left_eye_points = get_eye_points(
-                            face_landmarks.landmark, LEFT_EYE, frame_width, frame_height
-                        )
-                        right_eye_points = get_eye_points(
-                            face_landmarks.landmark, RIGHT_EYE, frame_width, frame_height
-                        )
-                        
-                        left_ear = calculate_ear(left_eye_points)
-                        right_ear = calculate_ear(right_eye_points)
-                        avg_ear = (left_ear + right_ear) / 2.0
-                        
-                        cv2.polylines(frame_rgb, [left_eye_points], True, (255, 0, 0), 2)
-                        cv2.polylines(frame_rgb, [right_eye_points], True, (255, 0, 0), 2)
-                        
-                        if avg_ear < EAR_THRESHOLD:
-                            if st.session_state.eyes_closed_start is None:
-                                st.session_state.eyes_closed_start = time.time()
-                            
-                            elapsed_time = time.time() - st.session_state.eyes_closed_start
-                            
-                            status_placeholder.error("👁️ YEUX FERMÉS")
-                            ear_placeholder.metric("EAR (Eye Aspect Ratio)", f"{avg_ear:.3f}")
-                            timer_placeholder.warning(f"⏱️ Durée: {elapsed_time:.1f}s / {CLOSED_EYES_TIME}s")
-                            
-                            cv2.putText(
-                                frame_rgb, "YEUX FERMES!", 
-                                (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 
-                                1, (255, 0, 0), 2
-                            )
-                            
-                            if elapsed_time >= CLOSED_EYES_TIME:
-                                if not st.session_state.alert_active:
-                                    st.session_state.alert_active = True
-                                    st.session_state.audio_played = False
-                                
-                                alert_placeholder.error("🚨 ALERTE! RÉVEILLEZ-VOUS! 🚨")
-                                cv2.putText(
-                                    frame_rgb, "!!! ALERTE !!!", 
-                                    (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 
-                                    1.5, (0, 0, 255), 3
-                                )
-                                
-                                if not st.session_state.audio_played:
-                                    autoplay_audio("alert.wav")
-                                    st.session_state.audio_played = True
-                        else:
-                            st.session_state.eyes_closed_start = None
-                            st.session_state.alert_active = False
-                            st.session_state.audio_played = False
-                            
-                            status_placeholder.success("✅ YEUX OUVERTS")
-                            ear_placeholder.metric("EAR (Eye Aspect Ratio)", f"{avg_ear:.3f}")
-                            timer_placeholder.info("⏱️ Durée: 0.0s / 10.0s")
-                            alert_placeholder.empty()
-                            
-                            cv2.putText(
-                                frame_rgb, "YEUX OUVERTS", 
-                                (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 
-                                1, (0, 255, 0), 2
-                            )
-                else:
-                    status_placeholder.warning("⚠️ Aucun visage détecté")
-                    ear_placeholder.empty()
-                    timer_placeholder.empty()
-                    alert_placeholder.empty()
-                    st.session_state.eyes_closed_start = None
-                    st.session_state.alert_active = False
-                    
-                    cv2.putText(
-                        frame_rgb, "Aucun visage detecte", 
-                        (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 
-                        1, (255, 255, 0), 2
-                    )
-                
-                frame_placeholder.image(frame_rgb, channels="RGB", use_container_width=True)
-                
-                time.sleep(0.03)
-                st.rerun()
+                status_placeholder.success("✅ YEUX OUVERTS")
+                timer_placeholder.info(f"⏱️ Durée: 0.0s / {CLOSED_EYES_TIME}s")
+            
+            ear_placeholder.metric("EAR (Eye Aspect Ratio)", f"{detector.current_ear:.3f}")
+            
+            if detector.alert_active:
+                alert_placeholder.error("🚨 ALERTE! RÉVEILLEZ-VOUS! 🚨")
+                if not st.session_state.last_alert_state:
+                    with audio_placeholder.container():
+                        autoplay_audio("alert.wav")
+                    st.session_state.last_alert_state = True
+            else:
+                alert_placeholder.empty()
+                if st.session_state.last_alert_state:
+                    audio_placeholder.empty()
+                    st.session_state.last_alert_state = False
+        else:
+            status_placeholder.warning("⚠️ Aucun visage détecté")
+            ear_placeholder.empty()
+            timer_placeholder.empty()
+            alert_placeholder.empty()
+            if st.session_state.last_alert_state:
+                audio_placeholder.empty()
+                st.session_state.last_alert_state = False
     else:
-        st.info("👆 Cliquez sur 'Démarrer la surveillance' pour commencer la détection")
-        st.markdown("""
-        ### 📋 Comment ça fonctionne:
-        1. **Détection du visage**: L'application utilise MediaPipe pour détecter votre visage
-        2. **Surveillance des yeux**: Elle surveille en permanence l'état de vos yeux
-        3. **Calcul EAR**: L'Eye Aspect Ratio (EAR) détermine si les yeux sont ouverts ou fermés
-        4. **Alerte**: Si vos yeux restent fermés pendant 10 secondes, une alerte est déclenchée
-        
-        ### ⚙️ Paramètres:
-        - **Seuil EAR**: {:.2f} (en dessous = yeux fermés)
-        - **Temps d'alerte**: {} secondes
-        """.format(EAR_THRESHOLD, CLOSED_EYES_TIME))
+        status_placeholder.info("⏸️ En attente de connexion caméra...")
+        ear_placeholder.empty()
+        timer_placeholder.empty()
+        alert_placeholder.empty()
+    
+    st.markdown("---")
+    st.markdown("""
+    ### 📋 Comment ça fonctionne:
+    1. **Accès caméra**: Autorisez l'accès à votre caméra dans votre navigateur
+    2. **Détection du visage**: L'application utilise MediaPipe pour détecter votre visage
+    3. **Surveillance des yeux**: Elle surveille en permanence l'état de vos yeux
+    4. **Calcul EAR**: L'Eye Aspect Ratio (EAR) détermine si les yeux sont ouverts ou fermés
+    5. **Alerte**: Si vos yeux restent fermés pendant 10 secondes, une alerte est déclenchée
+    
+    ### ⚙️ Paramètres:
+    - **Seuil EAR**: {:.2f} (en dessous = yeux fermés)
+    - **Temps d'alerte**: {} secondes
+    
+    ### 💡 Note:
+    Cette application accède à la caméra de votre navigateur grâce à WebRTC, ce qui permet son utilisation dans Replit.
+    """.format(EAR_THRESHOLD, CLOSED_EYES_TIME))
 
 
 if __name__ == "__main__":
